@@ -758,7 +758,16 @@ pub(super) fn on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        (std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1") || crate::list::thin::wanted()) && started()
+        // Explicit VICTORY_ASYNC_SUBMIT=0 wins over VICTORY_THIN (which otherwise
+        // turns this on). On RX 6800, THIN+relay send-ahead DEVICE_HUNGs in menus;
+        // relay with ASYNC off and RELAY_AHEAD capped is the stable overlap path.
+        let env = std::env::var_os("VICTORY_ASYNC_SUBMIT");
+        let wanted = match env.as_deref().and_then(|v| v.to_str()) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => crate::list::thin::wanted(),
+        };
+        wanted && started()
     })
 }
 

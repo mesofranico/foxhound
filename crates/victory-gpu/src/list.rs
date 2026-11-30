@@ -309,6 +309,12 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Idle host lists kept while an aperture segment of the card's memory is
+/// tight ([`trim_idle`]): their allocators' command memory lives in that
+/// 2 GB segment on RDNA2.
+#[cfg(windows)]
+const IDLE_WHEN_TIGHT: usize = 64;
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -335,6 +341,23 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// Lets idle host lists past [`IDLE_WHEN_TIGHT`] go, and their allocators'
+/// command memory with them: on RDNA2 that memory lies in a 2 GB aperture
+/// segment (kyokyotosh/VIctory-6700XT).
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() <= IDLE_WHEN_TIGHT {
+            return;
+        }
+        let gone = idle.0.split_off(IDLE_WHEN_TIGHT);
+        idle.1 -= gone.iter().map(|Idle(_, bytes)| bytes).sum::<u64>();
+        gone
+    };
+    drop(gone);
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -344,20 +367,51 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
-        drop(_state);
-        drop(_uploads);
+    keep_idle(
+        lists.into_iter().map(|Detached { host, _uploads, _state }| {
+            drop(_state);
+            drop(_uploads);
+            host
+        }),
+        ran,
+    );
+}
+
+/// [`recycle`] for lists sent ahead whose flight has landed
+/// (`crate::host::land`): what their commands named waits
+/// `crate::host::retire`'s lag, and the lists go back to the pool at once.
+///
+/// Held in the line of landed flights for that lag instead, hundreds of
+/// host lists kept their allocators' command memory in RDNA2's 2 GB
+/// aperture segment and the device was removed at world load.
+#[cfg(windows)]
+pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
+    let hosts = lists.into_iter().map(|Detached { host, _uploads, _state }| {
+        crate::host::retire((_state, _uploads, host.take_held()));
+        host
+    });
+    if pools() {
+        keep_idle(hosts, ran);
+    } else {
+        hosts.for_each(|host| {
+            host.give_prelude();
+            crate::host::retire(host);
+        });
+    }
+}
+
+/// Resets the host lists that ran and keeps them for [`fresh_list`], up to
+/// [`IDLE_MOST`]; the others go (their prelude returned to the pool).
+#[cfg(windows)]
+fn keep_idle(hosts: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) {
+    for (i, host) in hosts.enumerate() {
         if !ran.contains(&i) {
             continue;
         }
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
         }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());

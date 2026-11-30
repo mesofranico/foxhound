@@ -160,3 +160,177 @@ Its graphics settings object (the one that holds the frame rate) differs between
 38 fields: levels of 1 to 3 on Series X where Series S has 0 or 1, one scale of 1.0 against 0.8, the output size.
 `VICTORY_SETTINGS_DUMP` writes them out; `VICTORY_SETTINGS_SET` sets single ones, for finding which of them a
 lighter profile at the Series X output size could use.
+
+# What was learned on the RX 6800 (2026-11-30)
+
+One PC: Ryzen 9 7900 (12 cores), 64 GB, Radeon RX 6800 16 GB, Windows 11, 1440p, Series X
+profile, DLSS off (AMD). Log `foxhound-20261130-202700.log`; triage helpers in
+`scripts/triage-rx6800.ps1`.
+
+## Where a frame goes
+
+Quiet stretches hold the title's 33.3 ms (median ~33.3 across most one-second windows). Of 52
+frame-time windows: average median 38.8 ms, 122 frames over 50 ms, 13 over 100 ms, one boot/load
+longest of 3600 ms. Heaviest fps sample: **202.9 ms, submit wall** (preparing 99.6 ms, GPU 10.2).
+A later heavy sample flipped to the **card** (64.2 ms: preparing 21.5, GPU 33.5).
+
+## VRAM and residency
+
+Video memory after a mid-session change: **card own 10736 / 13907 MB**, shared with the PC
+**8014 MB**. Headroom on 16 GB is thinner than the 7900 XTX notes; closer to the 4070 SUPER spill
+pattern. Keep foxhound texture defaults; do not turn on `VICTORY_COPY_BESIDE` or
+`VICTORY_PORT_CONSTANTS`.
+
+## Known WARNs (not failures)
+
+- Device methods `0x1c8` / `0x218`: 29 log lines at boot only; **no** "called again after a pause"
+  mid-scene. Title falls back to the written create path (`device.rs`).
+- Texture "changed after upload → uploaded again": 18 times; re-upload path, not device loss.
+- No device-removed lines in this session.
+
+## Triage actions on this PC
+
+1. `.\scripts\triage-rx6800.ps1 -Action Warm` after scenes are visited (`VICTORY_PIPELINE_BOOK=1`
+   already on). Fingerprint changes invalidate `warm-done.txt`; warm again after a foxhound update.
+2. `.\scripts\triage-rx6800.ps1 -Action WatchVram` during a 15–20 minute outdoor stretch.
+3. F3 / `PANEL=1` in a heavy cutscene, then `-Action AnalyzeLog` to classify submit vs card vs
+   pipeline wait.
+4. Named visual defects only: `-Action Symptom -Name flicker|shadows|water|leaveout|unkpipe`.
+
+## Done on 2026-11-30 (fingerprint `7af26037bd9b47fc`)
+
+- `victory warm --used`: 1912 pipelines in 19 s (median 23 ms).
+- Full `victory warm`: 81675 more in 320 s (5 refused, 0 crashes; median 0.8 ms — most already
+  in the driver’s cache after `--used`).
+- Wall from fps lines: heaviest **submit** (202.9 ms); one heavy stretch **card** (64.2 ms).
+- 15 min `WatchVram` (overlapped warm children, not outdoor play): dedicated peak 2100 MB,
+  commit peak 41687 MB. Use the play-log VRAM peak (10736 MB own) for residency judgment.
+- No named visual defect this run; symptom presets written under
+  `%LOCALAPPDATA%\foxhound\triage\symptom-*.txt`.
+
+## Device removed ~frame 1340–1407 (both 20:27 and 20:55 runs)
+
+Reproducible `DXGI_ERROR_DEVICE_HUNG` as the world loads, card ~97–99% busy, many mesh first-binds.
+Breadcrumbs unsupported on this AMD host (`0x887A0004`). Same family as Marvisak/VIctory#59 /
+flamingo#106.
+
+### Fix applied here
+
+1. `State::forget_host_bind()` after `indirect::bound` / `open_batch` (`draw.rs`): clear pipeline,
+   both roots, and heaps. Kind-10 mesh was keeping graphics heaps/roots from before the clamp
+   (AMD page-faults on a heap-slot offset with no base).
+2. `VICTORY_D3D12_DRED=faults` works in release builds (not only diagnostics), so the next loss
+   should print `page fault at …` / `inside freed …` without needing breadcrumbs.
+3. Experiment: `VICTORY_BURY_LAG=256` (default 64 here) to hold retired GPU objects longer — AMD
+   reports elsewhere often end as use-after-free of textures after the heap fix.
+
+### What still fails without further work
+
+`forget_host_bind` alone (dist rebuild) still removed the device ~frame 1355. `VICTORY_MESH_TEST=skip`
+still removed it ~frame 1555 with card ~96% busy — so the remaining hang is not mesh-only.
+Upstream AMD threads also show a second family (`inside freed` textures / low-address readers).
+Need a DRED page-fault line from an in-world crash on this box to pick the next patch.
+
+### 2026-11-30 21:17–21:28 (forget_host_bind + DRED=faults + BURY_LAG=256)
+
+~11 min in menus (VRAM ~340 MB), then world entry at 21:28:04: burst of first-binds including
+flamingo’s six hung computes (`2dc602192abf6288`, `82849f7a614208eb`, `9afd549c4f530901`,
+`9ef9a9d818b27236`, `4fcf26015f70eecf`, `ba4e20a2fd348338`). Device removed ~3 s later; DRED
+page-fault empty on this AMD (`device-removed data; none`). Expanded `VICTORY_LEAVE_OUT` with
+those six hashes.
+
+### 2026-11-30 21:30–21:31 (LEAVE_OUT expanded)
+
+Still `DEVICE_HUNG` ~45 s / frame 1170 at world entry; flamingo hashes first-bound but draws
+dropped; DRED still empty. Leave-out alone is not enough.
+
+### 2026-11-30 21:34 — RELAY off (Frutiger2 / RX 6800)
+
+Same crash signature as Frutiger2 (`submissions sent ahead (VICTORY_RELAY=1)`). That branch
+reports **240–300 s in-world, zero removals** with only `VICTORY_RELAY=0` + `VICTORY_RELAY_COPY=0`.
+Defaults and this run switched to that. **Confirmed stable** through world entry on this box.
+
+### Perf on RX 6800 after RELAY=0 (Series X native 1440p)
+
+World samples ~6–12 fps (83–150 ms/frame). Wall is the **card** (~50–100 ms GPU), not submit.
+Preparing ~25–37 ms; copy-back ~4–9 ms. Indirect merge was off (~900–3800 ExecuteIndirects/frame,
+0 joined). Frutiger2 on the same GPU at 1080p also reports 4–10 fps / ~198 ms mean — throughput is
+the open problem upstream; 30 fps Series X 1440p is not available on this translation yet.
+
+### 2026-11-30 21:38 — first FPS pass
+
+Keep Series X profile + `RELAY=0`. Apply:
+1. `VICTORY_RENDER_1080P=1` (scene 1920×1080, output 2560×1440 — ~44% fewer scene pixels)
+2. `VICTORY_INDIRECT_MERGE=1` (join adjacent ExecuteIndirects)
+
+Result: still ~8–11 fps in world. GPU ~49–81 ms; preparing ~31 ms. `INDIRECT_MERGE` on but
+**0 joined** (title rebinds every draw). Pixel cut alone does not unlock 30 fps on RX 6800.
+
+### 2026-11-30 21:40 — Series S
+
+Switched to `--console series-s` (1080p class, title's lightest settings), `AMBIENT_SPECULAR=0`,
+keep `RELAY=0`. Still ~7–8 fps; user rejected quality cuts.
+
+### 2026-11-30 21:44 — quality restored, system + mapping throughput
+
+Back to **Series X native 2560×1440**. No resolution/profile downgrade.
+System: power plan **Desempenho Máximo** (was Equilibrado). HAGS needs admin to enable.
+Runtime (visual-neutral): `VICTORY_MAP_RUNS=1` (one view per consecutive page run),
+`VICTORY_SOFT_VIEWS=1` (pool+copies).
+
+### 2026-11-30 21:53 — safe CPU/GPU overlap (`VICTORY_RELAY_AHEAD`)
+
+Root issue: default relay send-ahead allows up to 256 host lists in flight; on RX 6800 that
+DEVICE_HUNGs at world entry. `RELAY=0` is stable but serializes prepare behind the card.
+
+Change in `host.rs`: `VICTORY_RELAY_AHEAD=<n>` caps **flights** in the air (alongside
+`LATE_WAIT_LISTS`). Also `ASYNC_SUBMIT=0` overrides `THIN` (`behind.rs`).
+
+A/B on this box (Series X 1440p):
+- `RELAY=1 AHEAD=2` + `THIN=1` (async on): DEVICE_HUNG in **menus** ~10 s
+- `RELAY=1 AHEAD=2` + `THIN=0 ASYNC=0`: menus OK ~40 s @ 30 fps; DEVICE_HUNG at **world
+  entry** (`2 submissions sent ahead … of 22 lists`)
+- `RELAY_AHEAD=1`: settle every flight (no multi-flight overlap)
+
+### 2026-11-30 22:00 — `relay_drain_hard` (Phase 1 from RDNA2 investigation)
+
+Root race: next prepare’s heap sync / `make_waiting` / card `ExecuteCommandLists`
+under an in-air flight. Fix in `host.rs`: for `RELAY=1` (`!relay_exact`), wait until
+`LINE` is empty before that hard half; skip early `heap_sync_first` on that path.
+Soft prepare may still overlap prior GPU. Retest: `RELAY=1 AHEAD=2 THIN=0 ASYNC=0`.
+
+### 2026-11-30 22:00 — drain after `card_steps` still hung
+
+World entry ~47 s: DEVICE_HUNG; “preparing … nothing of ours was running on the card”;
+`started 5020 finished 5019`. `card_steps` (GPU Execute) still ran under the prior flight.
+Moved `relay_drain_hard` to **before** `card_steps`.
+
+### 2026-11-30 22:03 — drain-before still DEVICE_HUNG
+
+World entry ~44 s with drain-before-`card_steps` + `AHEAD=2`: same signature —
+“preparing … nothing of ours was running”; `started 4814 finished 4813`;
+`1 submissions sent ahead … of 20 lists`. Hard drain stops heap/`card_steps`
+under a prior flight; the hang is the **in-air flight itself** (GPU dies on that
+work / title mutates under it). Back to **`RELAY=0`** (known stable through world).
+
+### 2026-11-30 22:07 — RELAY=0 world FPS baseline
+
+`6.4 fps, 157 ms/frame` (prepare 40 ms, **GPU 103 ms**, copy-back 9 ms). Card ~68% busy;
+~40–50 ms idle while submit prepares. Perfect CPU/GPU overlap would reclaim that idle →
+~8–9 fps ceiling; **GPU alone caps ~10 fps** at Series X 1440p on RX 6800.
+
+### 2026-11-30 22:12 — RELAY=2 AHEAD=1 also DEVICE_HUNG
+
+Exact stage (`RELAY=2`, `exact=true`) + `AHEAD=1` + `CARD_BUFFERS_MIN_MB=1`: menus OK;
+world entry ~45 s same hang (`1 submissions sent ahead … of 20 lists`). Any send-ahead
+is unsafe on this box. Stay on `RELAY=0`.
+
+### 2026-11-30 22:20 — real cause: 2 GB aperture segment (not mutation)
+
+Upstream (kyokyotosh/VIctory-6700XT, PastiiJay/klbf-lab #127): DEVICE_HUNG at world
+entry with relay is **VidMm aperture exhaustion**, not a GPU hang. `land()` held
+finished lists for `bury_lag` flights; each list’s command buffer (~1 MB) lives in
+the 2 GB aperture segment. Ported: `recycle_landed` (pool lists at once, `retire`
+held objects), `segments::tight` + settle/trim while ≥80%, prelude pool trim.
+Frutiger2: `THIN`/`ASYNC` are fine with relay once aperture is fixed. Target with
+`RELAY=2`: ~12–18 fps class on RDNA2 vs ~6–8 with `RELAY=0`.

@@ -1191,6 +1191,9 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(adapter) = adapter.as_ref() {
+            segments::log(adapter);
+        }
         tracing::info!(software, "host D3D12 device ready");
         Ok(Host {
             device,
@@ -1533,12 +1536,30 @@ impl Drop for HostList {
     }
 }
 
-/// The most preludes [`PRELUDES`] keeps.
-const PRELUDES_KEPT: usize = 256;
+/// The most preludes [`PRELUDES`] keeps, and while an aperture segment is
+/// tight ([`trim_preludes`]): 128 idle / 16 under pressure (kyokyotosh
+/// VIctory-6700XT aperture fix).
+const PRELUDES_KEPT: (usize, usize) = (128, 16);
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Lets idle preludes past [`PRELUDES_KEPT`].1 go when the aperture segment
+/// is tight, freeing their command memory in that segment.
+pub(crate) fn trim_preludes() {
+    if !prelude_pool() {
+        return;
+    }
+    let gone: Vec<Prelude> = {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = kept.len().min(PRELUDES_KEPT.1);
+        let gone = kept.split_off(keep);
+        PRELUDES_ALIVE.fetch_sub(gone.len() as u64, Ordering::Relaxed);
+        gone
+    };
+    drop(gone);
 }
 
 /// Preludes alive (held by a list or kept), for the memory line.
@@ -1593,6 +1614,16 @@ type States = std::collections::HashMap<
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
     std::hash::BuildHasherDefault<AddressHash>,
 >;
+
+/// What a host list that ran still held for its commands
+/// ([`HostList::take_held`]), kept through [`retire`] while the list itself
+/// is reset and pooled at once ([`crate::list::recycle_landed`]).
+pub(crate) struct Held {
+    _deferred: Deferred,
+    _states: States,
+    _twins: std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>,
+    _coming: Option<(usize, std::sync::Arc<aside::Coming>)>,
+}
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -2104,11 +2135,11 @@ pub(crate) fn dred_any() -> bool {
 /// Whether only the faulting address of a removed device is kept
 /// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
 /// it costs next to nothing and can stay on while the title is played.
+/// On without the diagnostics feature too: AMD hosts often refuse breadcrumbs
+/// (`DXGI_ERROR_UNSUPPORTED`) but still report the page-fault VA.
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults"))
 }
 
 /// The lists alive while device-removed data is on, by the number their name
@@ -3279,6 +3310,69 @@ fn late_most() -> usize {
     })
 }
 
+/// Cap how many relay flights may be in the air (`VICTORY_RELAY_AHEAD`).
+/// Unset: only [`late_most`] (host-list count) limits send-ahead. Set to N:
+/// also wait once N [`Late::Run`] flights are flying.
+///
+/// On RDNA2 (RX 6800), unbounded send-ahead (`late_most` default 256 lists)
+/// DEVICE_HUNGs at world entry; `VICTORY_RELAY=0` is stable but serializes
+/// prepare behind the card. `VICTORY_RELAY_AHEAD=2` keeps at most one flight
+/// overlapping the next prepare — the smallest useful CPU/GPU overlap.
+fn relay_ahead() -> Option<usize> {
+    static AHEAD: OnceLock<Option<usize>> = OnceLock::new();
+    *AHEAD.get_or_init(|| {
+        let n = std::env::var("VICTORY_RELAY_AHEAD")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .map(|n: usize| n.max(1));
+        if let Some(n) = n {
+            tracing::info!(
+                ahead = n,
+                "relay flights capped (VICTORY_RELAY_AHEAD): at most {n} submission(s) in the air"
+            );
+        }
+        n
+    })
+}
+
+fn flights_flying(line: &Line) -> usize {
+    line.line.iter().filter(|item| matches!(item, Late::Run(_))).count()
+}
+
+/// Whether the line is at the send-ahead cap ([`late_most`] and optional [`relay_ahead`]).
+fn too_many_flying(line: &Line) -> bool {
+    if line.lists >= late_most() {
+        return true;
+    }
+    match relay_ahead() {
+        Some(n) => flights_flying(line) >= n,
+        None => false,
+    }
+}
+
+/// Inverse of [`too_many_flying`] for [`relay_wait`] under [`relay_exact`].
+fn flying_under_cap(line: &Line) -> bool {
+    if line.lists >= late_most() {
+        return false;
+    }
+    match relay_ahead() {
+        Some(n) => flights_flying(line) < n,
+        None => true,
+    }
+}
+
+/// `VICTORY_RELAY=1` only (`!relay_exact`): wait until every in-air flight has
+/// landed before the hard half of prepare (heap sync, card `ExecuteCommandLists`,
+/// `make_waiting`). Soft work above may still overlap the prior flight's GPU;
+/// mutating descriptor heaps / waiting textures under that flight DEVICE_HUNGs
+/// on RDNA2 (RX 6800). Stage 2 (`RELAY=2`) keeps its selective waits instead.
+fn relay_drain_hard(why: usize) {
+    if !(relay() && !relay_exact()) || !flying() {
+        return;
+    }
+    relay_wait(why, |line| line.line.is_empty() && !line.settling);
+}
+
 /// Whether a submission with bottom-of-pipe writes may fly
 /// (`VICTORY_LATE_WAIT_WRITES=0`: it is settled as soon as it is sent, so
 /// the title is told at once, as before; for telling a title that polls
@@ -4189,15 +4283,17 @@ pub(crate) fn settle_for_fence() {
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
-/// a queue does for the lists it ran (`crate::list::recycle`).
+/// a queue does for the lists it ran (`crate::list::recycle_landed`): what
+/// their commands named waits [`bury_lag`] submissions more ([`retire`]);
+/// the lists and their allocators are used again at once.
+///
+/// Holding landed flights for `bury_lag` instead kept hundreds of host
+/// lists' command memory in RDNA2's 2 GB aperture segment and removed the
+/// device at world load (kyokyotosh/VIctory-6700XT).
 fn land() {
-    let landed: Vec<_> = {
-        let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
-        line.landed.drain(..n).collect()
-    };
+    let landed = std::mem::take(&mut line().landed);
     for (lists, order) in landed {
-        crate::list::recycle(lists, &order);
+        crate::list::recycle_landed(lists, &order);
     }
 }
 
@@ -4657,6 +4753,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod segments;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -6450,7 +6547,9 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            // Force init/log of VICTORY_RELAY_AHEAD on first send-ahead.
+            let _ = relay_ahead();
+            too_many_flying(&line)
         };
         // Published: in the air from here on; the sender sends it.
         if let Some(handoff) = sent.handoff {
@@ -6458,13 +6557,23 @@ impl Host {
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        // An aperture segment near its limit: every flight lands before the
+        // next is sent, as without sending ahead, and idle host lists past a
+        // few go, their command memory with them ([`segments`]).
+        let tight = self.adapter.as_ref().is_some_and(segments::tight);
+        if tight {
+            crate::list::trim_idle();
+            trim_preludes();
+        }
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
         } else if sizes {
             self.settle(&mut submitted, WHY_READ);
+        } else if tight {
+            self.settle(&mut submitted, WHY_MOST);
         } else if most && relay_exact() {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            // Until under the list and flight caps, not until empty.
+            relay_wait(WHY_MOST, |line| flying_under_cap(line));
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -6860,7 +6969,10 @@ impl Host {
         let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
         // Else with [`heap_sync_first`]: the heaps' records begun now, beside
         // the planning of steps done on the card and the look at flights.
-        let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+        // Not with `VICTORY_RELAY=1`: hard drain must finish before any heap
+        // sync (see [`relay_drain_hard`]).
+        let first_heaps = (late && heaps_mark == 0 && heap_sync_first() && !(relay() && !relay_exact()))
+            .then(crate::descriptor::begin_sync_heaps);
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut batch = Batch::reused();
@@ -6877,6 +6989,12 @@ impl Host {
         });
         // Whether flights were settled for the sweep meanwhile.
         let mut settled_for_sweep = false;
+        // Soft→hard for `VICTORY_RELAY=1`: drain before `card_steps` too —
+        // that path records/executes on the draw queue; doing it under an
+        // in-air flight DEVICE_HUNGs on RDNA2 (drain after card_steps was too late).
+        if late {
+            relay_drain_hard(WHY_SYNC);
+        }
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -7880,13 +7998,29 @@ impl HostList {
             return;
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        if kept.len() < PRELUDES_KEPT.0 {
             kept.push(prelude);
         } else {
             drop(kept);
             drop(prelude);
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    /// What the list holds for the commands it recorded: its deferred work,
+    /// the host textures and twins it names, the refreshes still being
+    /// found. Taken out to be kept through [`retire`] while the list itself
+    /// is reset and used again ([`land`]); [`HostList::reset`] then finds
+    /// them empty.
+    pub(crate) fn take_held(&self) -> Held {
+        let held = Held {
+            _deferred: std::mem::take(&mut *self.deferred()),
+            _states: std::mem::take(&mut *self.states.lock().unwrap_or_else(|e| e.into_inner())),
+            _twins: std::mem::take(&mut *self.twins.lock().unwrap_or_else(|e| e.into_inner())),
+            _coming: self.coming.lock().unwrap_or_else(|e| e.into_inner()).take(),
+        };
+        self.has_prelude_uploads.store(false, Ordering::Relaxed);
+        held
     }
 
     /// Only after the list's last submission finished (every one is waited

@@ -1702,6 +1702,18 @@ impl State {
 
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
+    /// The next [`bind`] must set heaps, both root signatures and the
+    /// pipeline again: a clamp for an indirect record binds a compute
+    /// pipeline of its own, and mesh ExecuteIndirect would otherwise keep
+    /// the graphics heaps/roots from before the clamp (AMD page-faults on
+    /// a heap-slot offset with no base; device removed).
+    fn forget_host_bind(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
+    }
+
     /// list has nothing set, so what the title set so far is set again.
     /// The pipeline, the root signatures and the heaps are set by the next
     /// draw or dispatch (`bind`, which is told here that the host list has
@@ -1713,10 +1725,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
-        self.host_pipeline = 0;
-        self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
-        self.host_heaps_set = false;
+        self.forget_host_bind();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -5292,8 +5301,11 @@ impl State {
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
-        self.host_pipeline = 0;
-        self.host_roots[1] = 0;
+        // The batch's clamp binds a compute pipeline and its own heaps/roots.
+        // Mesh (kind 10) reuses the graphics root and heaps from before unless
+        // both are forgotten: AMD then faults with a heap-slot offset and no base
+        // (device removed). Kind-2 compute rebinds its root anyway.
+        self.forget_host_bind();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at, SLOT, true))
@@ -5470,8 +5482,9 @@ impl State {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+                // Same as after open_batch: the clamp's compute pipeline must not
+                // leave the list's graphics heaps/roots looking current for mesh.
+                self.forget_host_bind();
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,

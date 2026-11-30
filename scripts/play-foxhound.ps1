@@ -22,7 +22,7 @@ param(
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
-    # the title; 4k: the stock Series X output (3840x2160).
+    # the title; 4k: stock Series X output (3840x2160).
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
@@ -37,14 +37,23 @@ param(
 $repo = Split-Path $PSScriptRoot -Parent
 $settings = @{
     # Submission and copy machinery
-    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+    # RDNA2 aperture fix (recycle_landed + SEGMENT_TIGHT): RELAY safe again.
+    # Frutiger2: only RELAY off was the kill; THIN/ASYNC stay on for FPS.
+    VICTORY_THIN = '1'; VICTORY_ASYNC_SUBMIT = '1'; VICTORY_JOIN_PARTS = '8'
+    VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '0'; VICTORY_WIDE_BACK = '1'
+    VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = '1024'
+    VICTORY_SEGMENT_TIGHT = '80'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
+    # Join adjacent ExecuteIndirects (thousands/frame on world load; off by default)
+    VICTORY_INDIRECT_MERGE = '1'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
+    # One Windows view per consecutive page run (not per page) — big cut in map/unmap syscalls
+    VICTORY_MAP_RUNS = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
-    # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
-    VICTORY_SOFT_VIEWS = 'copies'
+    # Soft views for pool + copies: keep titles mappings without Windows views until CPU touches them
+    VICTORY_SOFT_VIEWS = '1'
     # Textures: pool with no blocks made ahead, 16 ms a pass, no catch-up, levels not on demand (sharp)
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
     VICTORY_TEXTURE_STAGE_MS = '16'; VICTORY_LEVELS_ON_DEMAND = '0'
@@ -68,8 +77,8 @@ $settings = @{
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
-    # Left out: the decal heap's defragmentation (5.6 ms of GPU a frame) and the heat-haze pass (smeared blocks)
-    VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+    # Left out: decal defrag, heat-haze, and AMD world-entry DEVICE_HUNG computes (flamingo#106)
+    VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298,2dc602192abf6288,82849f7a614208eb,9afd549c4f530901,9ef9a9d818b27236,4fcf26015f70eecf,ba4e20a2fd348338'
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
 }
