@@ -37,14 +37,14 @@ param(
 $repo = Split-Path $PSScriptRoot -Parent
 $settings = @{
     # Submission and copy machinery
-    # RDNA2 aperture fix (recycle_landed + SEGMENT_TIGHT): RELAY safe again.
-    # Frutiger2: only RELAY off was the kill; THIN/ASYNC stay on for FPS.
+    # RDNA2: aperture fix + Frutiger2/6700XT copy-back wins (RELAY_COPY, WIDE_MERGE, 1 MiB floor).
+    # Do not set CARD_BUFFERS_MIN_KB — it overrides MIN_MB and undoes the 1 MiB floor.
     VICTORY_THIN = '1'; VICTORY_ASYNC_SUBMIT = '1'; VICTORY_JOIN_PARTS = '8'
-    VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '0'; VICTORY_WIDE_BACK = '1'
+    VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_MERGE = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = '1024'
     VICTORY_SEGMENT_TIGHT = '80'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
+    VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     # Join adjacent ExecuteIndirects (thousands/frame on world load; off by default)
     VICTORY_INDIRECT_MERGE = '1'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
