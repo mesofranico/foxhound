@@ -334,3 +334,13 @@ the 2 GB aperture segment. Ported: `recycle_landed` (pool lists at once, `retire
 held objects), `segments::tight` + settle/trim while ≥80%, prelude pool trim.
 Frutiger2: `THIN`/`ASYNC` are fine with relay once aperture is fixed. Target with
 `RELAY=2`: ~12–18 fps class on RDNA2 vs ~6–8 with `RELAY=0`.
+
+### 2026-11-30 22:26 — copy-back pass (Frutiger2 / 6700XT knobs)
+
+World wall after aperture fix was **~45 ms fetch wait** on the draw queue
+(`RELAY_COPY=0`) plus `CARD_BUFFERS_MIN_KB=64` overriding the 1 MiB floor.
+
+Applied (no code): `RELAY_COPY=1`, `WIDE_MERGE=1`, drop `MIN_KB` (keep `MIN_MB=1` /
+`MB=1024`). Stable through world. Sample busy frames: **~15 fps** (was ~12);
+copy-back **6 ms / 1 MB** (was ~50 ms / 6 MB); fetch wait **2.4 ms** (was ~45);
+prepare **13–20 ms** (was ~75). Peaks ~26 fps in lighter scenes.
